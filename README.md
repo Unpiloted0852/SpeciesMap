@@ -38,7 +38,8 @@ Coffee: https://ko-fi.com/unpiloted0852
   house sparrow, rock pigeon), where most of the range is missing. The app checks each file
   against iNaturalist's own map tiles of the same model and, when the file falls far short,
   rebuilds the range by tracing those tiles.
-- The app needs an internet connection for search, ranges and the map.
+- The app needs an internet connection for search, the map and new ranges. Ranges already loaded
+  are kept on the device and downloaded again after 30 days.
 - No API keys are needed. The base map is [OpenFreeMap](https://openfreemap.org) (OpenMapTiles
   schema, OpenStreetMap data), drawn with [MapLibre GL JS](https://maplibre.org); range geometry
   is worked out on the device with [Turf](https://turfjs.org). Both libraries are bundled in

@@ -13,6 +13,8 @@
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   })();
 </script>
+<link rel="preconnect" href="https://api.inaturalist.org" crossorigin>
+<link rel="preconnect" href="https://inaturalist-open-data.s3.amazonaws.com" crossorigin>
 <link rel="stylesheet" href="lib/maplibre-gl.css">
 <style>
   :root {
@@ -631,18 +633,81 @@ function toFeature(gj) {
   }
   return null;
 }
+/* Ranges are kept on the device, so the list opens without downloading them again. Keys are
+   'm<id>' for one taxon's modelled range and 'g<id>' for a group's combined one. If storage is
+   unavailable every read comes back empty and the app simply downloads as needed. */
+const DAY = 864e5;
+const KEEP_RANGE = 30 * DAY;  // then downloaded again, as iNaturalist updates its model
+const KEEP_ABSENT = 7 * DAY;  // "no range modelled" may change sooner
+const DROP_UNUSED = 90 * DAY; // anything still in use is renewed long before this
+const rangeDb = new Promise(resolve => {
+  try {
+    const open = indexedDB.open('speciesmap', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('ranges', { keyPath: 'key' }).createIndex('at', 'at');
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => resolve(null);
+  } catch (e) { resolve(null); }
+});
+async function readSaved(key) {
+  const db = await rangeDb;
+  if (!db) return null;
+  return new Promise(resolve => {
+    try {
+      const get = db.transaction('ranges').objectStore('ranges').get(key);
+      get.onsuccess = () => resolve(get.result || null);
+      get.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+async function writeSaved(record) {
+  const db = await rangeDb;
+  if (!db) return;
+  try {
+    const tx = db.transaction('ranges', 'readwrite');
+    tx.onabort = () => console.warn('range not saved', tx.error);
+    tx.objectStore('ranges').put(record);
+  } catch (e) { console.warn('range not saved', e); }
+}
+async function dropUnused() {
+  const db = await rangeDb;
+  if (!db) return;
+  try {
+    const ranges = db.transaction('ranges', 'readwrite').objectStore('ranges');
+    const old = ranges.index('at').openKeyCursor(IDBKeyRange.upperBound(Date.now() - DROP_UNUSED));
+    old.onsuccess = () => {
+      if (!old.result) return;
+      ranges.delete(old.result.primaryKey);
+      old.result.continue();
+    };
+  } catch (e) { /* tried again next launch */ }
+}
+const isFresh = saved => !!saved && Date.now() - saved.at < (saved.feature ? KEEP_RANGE : KEEP_ABSENT);
+
+// Resolves to a record { key, feature, checked, at }, plus rebuilt once checked; feature is null if no range is modelled.
+// An out-of-date saved copy is still used when a new one cannot be downloaded.
 async function fetchModel(taxonId) {
-  const r = await fetch(`${RANGES}/${taxonId}.geojson`);
-  if (r.status === 403 || r.status === 404) return null; // no range modelled for this taxon
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const feature = toFeature(await r.json());
-  return feature && await repairRange(taxonId, feature);
+  const key = 'm' + taxonId;
+  const saved = await readSaved(key);
+  if (isFresh(saved)) return saved;
+  try {
+    const r = await fetch(`${RANGES}/${taxonId}.geojson`);
+    const absent = r.status === 403 || r.status === 404;
+    if (!r.ok && !absent) throw new Error(`HTTP ${r.status}`);
+    const feature = absent ? null : toFeature(await r.json());
+    const record = { key, feature, checked: !feature, at: Date.now() };
+    writeSaved(record);
+    return record;
+  } catch (e) {
+    if (saved) return saved;
+    throw e;
+  }
 }
 
 /* iNaturalist's published range files are wrong for some very widespread species (red fox,
    house sparrow, rock pigeon): the main landmass is missing and only fragments remain. Its
    map tiles of the same model are right, so each file is checked against the whole-world
-   tile, and a range that falls far short is rebuilt by tracing the tiles instead. */
+   tile, and a range that falls far short is rebuilt by tracing the tiles instead. The tiles can
+   take many seconds, so the file is drawn first and checked afterwards (see checkItem). */
 const TILE_PX = 512;       // the geomodel tile size
 const TRACE_ZOOM = 2;      // 4 x 4 tiles: about 20 km per pixel at the equator
 const mercY = lat => {
@@ -663,7 +728,14 @@ function mercatorShare(feature) {
   return polys.reduce((sum, p) => sum + ringArea(p[0]) - p.slice(1).reduce((h, r) => h + ringArea(r), 0), 0);
 }
 async function tilePixels(taxonId, z, x, y) {
-  const r = await fetch(`${API}/geomodel/${taxonId}/${z}/${x}/${y}.png?thresholded=true`);
+  const giveUp = new AbortController();
+  const timer = setTimeout(() => giveUp.abort(), 45000);
+  try {
+    return await readTile(`${API}/geomodel/${taxonId}/${z}/${x}/${y}.png?thresholded=true`, giveUp.signal);
+  } finally { clearTimeout(timer); }
+}
+async function readTile(url, signal) {
+  const r = await fetch(url, { signal });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const bitmap = await createImageBitmap(await r.blob());
   const canvas = document.createElement('canvas');
@@ -672,20 +744,15 @@ async function tilePixels(taxonId, z, x, y) {
   ctx.drawImage(bitmap, 0, 0, TILE_PX, TILE_PX);
   return ctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
 }
+// Resolves to the range to use: the one given if it is sound. Rejects if the tiles can't be had.
 async function repairRange(taxonId, feature) {
-  let world;
-  try { world = await tilePixels(taxonId, 0, 0, 0); } catch (e) { return feature; }
+  const world = await tilePixels(taxonId, 0, 0, 0);
   let covered = 0;
   for (let i = 3; i < world.length; i += 4) if (world[i] > 60) covered++;
   const share = covered / (TILE_PX * TILE_PX);
   // Small ranges are too few pixels to judge, and the fault only shows in huge ones.
   if (share < 0.01 || mercatorShare(feature) > share * 0.5) return feature;
-  try {
-    return await traceRange(taxonId, world) || feature;
-  } catch (e) {
-    console.warn('trace failed', e);
-    return feature;
-  }
+  return await traceRange(taxonId, world) || feature;
 }
 async function traceRange(taxonId, world) {
   const n = 1 << TRACE_ZOOM, size = n * TILE_PX, block = TILE_PX / n;
@@ -699,7 +766,7 @@ async function traceRange(taxonId, world) {
     }
     if (any) tiles.push([tx, ty]);
   }
-  await pool(tiles, 6, async ([tx, ty]) => {
+  await pool(tiles, 2, async ([tx, ty]) => {
     const px = await tilePixels(taxonId, TRACE_ZOOM, tx, ty);
     for (let y = 0; y < TILE_PX; y++) {
       const row = (ty * TILE_PX + y) * size + tx * TILE_PX;
@@ -780,37 +847,54 @@ async function pool(list, size, fn) {
   }));
   return out;
 }
-// Resolves to { feature, note }. Species have their own modelled range; a group (genus and
+// Resolves to { feature, note, members, unchecked }, where unchecked lists the taxon ids whose
+// range files still need checking. Species have their own modelled range; a group (genus and
 // above) is the union of its most-observed species; a subspecies falls back to its species.
 async function fetchRange(taxon, onProgress) {
-  const direct = await fetchModel(taxon.id);
-  if (direct) return { feature: direct, note: '' };
-
-  if (taxon.level < 10 && taxon.parentId) {
-    const parent = await fetchModel(taxon.parentId);
-    return parent ? { feature: parent, note: 'Showing the range of its parent species' } : { feature: null };
+  const isGroup = taxon.level > 10;
+  const saved = isGroup ? await readSaved('g' + taxon.id) : null;
+  if (isFresh(saved)) return saved;
+  try {
+    const single = (id, model, note) => ({ feature: model.feature, note, unchecked: model.checked ? [] : [id] });
+    const direct = await fetchModel(taxon.id);
+    if (direct.feature) return single(taxon.id, direct, '');
+    if (taxon.level < 10 && taxon.parentId) {
+      return single(taxon.parentId, await fetchModel(taxon.parentId), 'Showing the range of its parent species');
+    }
+    return isGroup ? await fetchGroup(taxon, onProgress) : { feature: null };
+  } catch (e) {
+    if (saved) return saved;
+    throw e;
   }
-  if (taxon.level <= 10) return { feature: null };
-
+}
+async function fetchGroup(taxon, onProgress) {
   onProgress('Finding its species…');
   const counts = await getJson(`${API}/observations/species_counts?taxon_id=${taxon.id}&per_page=${GROUP_LIMIT}`);
   const species = (counts.results || []).map(r => toTaxon(r.taxon));
-  let done = 0;
+  const unchecked = [];
+  let done = 0, failed = 0;
   const members = (await pool(species, 6, async taxon => {
-    const feature = await fetchModel(taxon.id).catch(() => null);
+    const model = await fetchModel(taxon.id).catch(() => { failed++; return { feature: null, checked: true }; });
     onProgress(`Loading species ${++done} of ${species.length}…`);
-    return feature && { taxon, feature, km2: turf.area(feature) / 1e6 };
+    if (!model.checked) unchecked.push(taxon.id);
+    return model.feature && { taxon, feature: model.feature, km2: turf.area(model.feature) / 1e6 };
   })).filter(Boolean);
-  if (!members.length) return { feature: null };
+  if (!members.length) {
+    if (failed) throw new Error('no species could be loaded');
+    return { feature: null };
+  }
   onProgress('Combining ranges…');
   await paint();
-  const feature = members.length === 1
-    ? members[0].feature
-    : turf.union(turf.featureCollection(members.map(m => m.feature)));
   // Largest first, so smaller ranges are drawn on top of the ones that contain them.
   members.sort((x, y) => y.km2 - x.km2).forEach((m, i) => { m.color = memberColor(i); });
   const most = counts.total_results > species.length ? ' most-observed' : '';
-  return { feature, members, note: `Combined from its ${members.length}${most} species` };
+  const group = { key: 'g' + taxon.id, feature: combine(members), members, unchecked, at: Date.now(),
+    note: `Combined from its ${members.length}${most} species` };
+  if (!failed) writeSaved(group); // one with species missing is tried again next time
+  return group;
+}
+function combine(members) {
+  return members.length === 1 ? members[0].feature : turf.union(turf.featureCollection(members.map(m => m.feature)));
 }
 // A group can hold up to GROUP_LIMIT species, more than any fixed palette: step round the hue
 // wheel by the golden angle and vary lightness so neighbours in the list stay distinct.
@@ -846,6 +930,7 @@ async function loadItem(it) {
     if (!state.items.includes(it)) return;
     it.note = res.note || '';
     it.members = res.members || [];
+    it.unchecked = res.unchecked || [];
     if (res.feature) {
       it.feature = res.feature;
       it.km2 = turf.area(res.feature) / 1e6;
@@ -861,6 +946,64 @@ async function loadItem(it) {
   syncLayer(it);
   await compare();
   if (!state.items.some(i => i.status === 'loading')) fitTo(state.shared ? [state.shared] : shownItems().map(i => i.feature));
+  if (it.status === 'ok') checkItem(it);
+}
+/* Checks an item's range files once it is on the map, and redraws it if any had to be rebuilt.
+   Only two checks run at a time across all items: the tiles come from the same server as search,
+   which a browser opens just six connections to. */
+let checksRunning = 0;
+const checksWaiting = [];
+async function inCheckQueue(fn) {
+  if (checksRunning >= 2) await new Promise(r => checksWaiting.push(r)); // handed the finished check's place
+  else checksRunning++;
+  try { return await fn(); } finally {
+    if (checksWaiting.length) checksWaiting.shift()(); else checksRunning--;
+  }
+}
+async function checkItem(it) {
+  const pending = it.unchecked || [];
+  if (!pending.length) return;
+  const isGroup = it.members.length > 0;
+  const rebuilt = new Map(), unchecked = [];
+  await Promise.all(pending.map(id => inCheckQueue(async () => {
+    if (!state.items.includes(it)) return;
+    try {
+      const model = await readSaved('m' + id);
+      if (model && model.checked) { // done meanwhile for another item
+        if (model.rebuilt) rebuilt.set(id, model.feature);
+        return;
+      }
+      const given = isGroup ? it.members.find(m => m.taxon.id === id).feature : it.feature;
+      const feature = await repairRange(id, given);
+      if (feature !== given) rebuilt.set(id, feature);
+      writeSaved({ key: 'm' + id, feature, checked: true, rebuilt: feature !== given, at: model ? model.at : Date.now() });
+    } catch (e) {
+      console.warn('range not checked', id, e);
+      unchecked.push(id); // tried again next launch
+    }
+  })));
+  if (!state.items.includes(it)) return;
+  it.unchecked = unchecked;
+  if (rebuilt.size) {
+    await paint();
+    if (isGroup) {
+      it.members.forEach(m => {
+        if (!rebuilt.has(m.taxon.id)) return;
+        m.feature = rebuilt.get(m.taxon.id);
+        m.km2 = turf.area(m.feature) / 1e6;
+      });
+      it.members.sort((x, y) => y.km2 - x.km2);
+      it.feature = combine(it.members);
+    } else it.feature = [...rebuilt.values()][0];
+    it.km2 = turf.area(it.feature) / 1e6;
+    dropLayer(it);
+    syncLayer(it);
+    compare();
+  }
+  if (isGroup) {
+    const saved = await readSaved('g' + it.taxon.id);
+    if (saved) writeSaved({ ...saved, feature: it.feature, members: it.members, unchecked });
+  }
 }
 function removeItem(it) {
   state.items = state.items.filter(i => i !== it);
@@ -1210,7 +1353,14 @@ async function search(term) {
     renderSuggestions('Could not reach iNaturalist. Check your connection.');
   }
 }
-q.addEventListener('focus', () => document.body.classList.add('searching'));
+q.addEventListener('focus', () => {
+  document.body.classList.add('searching');
+  // An idle connection is soon closed, so open one again while the first letters are typed.
+  const link = document.createElement('link');
+  link.rel = 'preconnect'; link.href = 'https://api.inaturalist.org'; link.crossOrigin = 'anonymous';
+  document.head.append(link);
+  setTimeout(() => link.remove(), 5000);
+});
 q.addEventListener('blur', () => { if (!q.value) document.body.classList.remove('searching'); });
 q.addEventListener('input', () => {
   const term = q.value.trim();
@@ -1296,6 +1446,7 @@ try {
 applyTheme();
 render();
 restore();
+dropUnused();
 if (native) native.checkForUpdate(false);
 </script>
 </body>
